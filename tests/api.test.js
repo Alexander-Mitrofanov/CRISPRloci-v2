@@ -12,6 +12,80 @@ function jsonResponse(payload, status = 200) {
 afterEach(() => vi.useRealTimers());
 
 describe("API client", () => {
+  it("enforces the registered artifact size even without Content-Length", async () => {
+    const client = createApiClient(
+      "https://analysis.example.org",
+      async () => new Response("tree"),
+    );
+    await expect(client.downloadArtifact("job", "id", "token", { maxBytes: 3 })).rejects.toThrow(
+      /size/i,
+    );
+    const exact = await client.downloadArtifact("job", "id", "token", { maxBytes: 4 });
+    expect(await exact.text()).toBe("tree");
+  });
+
+  it.each(["<html>offline</html>", "null", "[]", "{}", ""])(
+    "rejects a successful response with invalid API content %j",
+    async (body) => {
+      const client = createApiClient(
+        "https://analysis.example.org",
+        async () => new Response(body),
+      );
+      await expect(client.health()).rejects.toMatchObject({ code: "invalid_response" });
+      await expect(client.getJob("job-1", "token")).rejects.toMatchObject({
+        code: "invalid_response",
+      });
+    },
+  );
+
+  it("keeps the HTTP status when the proxy returns an HTML error page", async () => {
+    const fetcher = async () => new Response("<html>outage</html>", { status: 503 });
+    const client = createApiClient("https://analysis.example.org", fetcher);
+    await expect(client.config()).rejects.toMatchObject({
+      status: 503,
+      message: "The analysis service returned status 503.",
+    });
+  });
+
+  it.each(["health", "config", "cancelJob"])(
+    "applies the %s request deadline while reading the body",
+    async (method) => {
+      vi.useFakeTimers();
+      const fetcher = async (_url, { signal }) => ({
+        ok: true,
+        json: () =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () =>
+              reject(new DOMException("Aborted", "AbortError")),
+            );
+          }),
+      });
+      const client = createApiClient("https://analysis.example.org", fetcher);
+      const request = method === "cancelJob" ? client.cancelJob("job", "token") : client[method]();
+      const pending = expect(request).rejects.toMatchObject({ code: "request_timeout" });
+      await vi.advanceTimersByTimeAsync(15_000);
+      await pending;
+    },
+  );
+
+  it("releases a stalled submission without automatically submitting again", async () => {
+    vi.useFakeTimers();
+    const fetcher = vi.fn(
+      (_url, { signal }) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        }),
+    );
+    const client = createApiClient("https://analysis.example.org", fetcher);
+    const pending = expect(client.submit({})).rejects.toMatchObject({
+      code: "request_timeout",
+      message: expect.stringContaining("may already have been queued"),
+    });
+    await vi.advanceTimersByTimeAsync(180_000);
+    await pending;
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
   it("reads sequence artifacts with bounded bytes and header-only authentication", async () => {
     const fetchMock = vi.fn(async () => new Response('{"records":[]}'));
     const client = createApiClient("https://analysis.example.org", fetchMock);
@@ -170,6 +244,7 @@ describe("API client", () => {
         cache: "no-store",
         credentials: "omit",
         referrerPolicy: "no-referrer",
+        redirect: "error",
       });
     }
   });

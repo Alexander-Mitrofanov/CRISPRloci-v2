@@ -27,6 +27,28 @@ afterEach(() => {
 });
 
 describe("verified local example", () => {
+  it("protects the draft when the user types while an example is loading", async () => {
+    let finish;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url) =>
+        String(url).endsWith(exampleAssetsFor("orientation").input)
+          ? new Promise((resolve) => {
+              finish = resolve;
+            })
+          : { ok: true, text: async () => JSON.stringify(snapshot) },
+      ),
+    );
+    render(AnalysisForm, { props: { service, limits, initialMode: "orientation" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Load example" }));
+    const input = screen.getByRole("textbox");
+    const draft = ">a\nACGT\n>b\nACGA\n";
+    await fireEvent.update(input, draft);
+    finish({ ok: true, text: async () => exampleFasta });
+    await screen.findByRole("button", { name: "Load example" });
+    expect(input).toHaveValue(draft);
+  });
+
   it("loads bound assets and reveals the result only after explicit viewing", async () => {
     const fetchMock = vi.fn(async (url) =>
       String(url).endsWith(exampleAssetsFor("orientation").input)

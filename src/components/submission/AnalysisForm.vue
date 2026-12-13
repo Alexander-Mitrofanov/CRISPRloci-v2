@@ -29,6 +29,7 @@ const {
   filename,
   options,
   submitting,
+  readingFile,
   loadingExample,
   hasExample,
   error,
@@ -165,6 +166,7 @@ function focusIssue(field) {
             v-model:filename="filename"
             :inspection="inspection"
             :max-request-bytes="limits.maxRequestBytes"
+            @file-pending="readingFile = $event"
           />
           <FastaInput
             v-else
@@ -180,9 +182,10 @@ function focusIssue(field) {
             :spacer-input="['viral_search', 'spacer_association'].includes(mode)"
             :molecule="molecule"
             :loading-example="loadingExample"
-            :show-example="hasExample"
-            :example-disabled="hasActiveJob"
+            :show-example="hasExample && !initialInput"
+            :example-disabled="hasActiveJob || readingFile || submitting"
             :max-request-bytes="limits.maxRequestBytes"
+            @file-pending="readingFile = $event"
             @load-example="loadExample"
           /><ReadinessPanel
             :inspection="inspection"

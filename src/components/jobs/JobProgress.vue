@@ -60,6 +60,7 @@ const current = computed(
 );
 const currentIndex = computed(() => stages.value.findIndex((stage) => stage.id === current.value));
 const terminal = computed(() => TERMINAL_STATUSES.has(props.job?.status));
+const cancellationPending = computed(() => !terminal.value && props.job.cancel_requested);
 const statusKnown = computed(() => props.job?.status && props.job.status !== "unknown");
 const successful = computed(() =>
   ["completed", "completed_no_eligible_groups"].includes(props.job?.status),
@@ -77,7 +78,13 @@ const successful = computed(() =>
           id="job-heading"
           tabindex="-1"
         >
-          {{ connectionError ? "Job status unavailable" : statusCopy(job?.status || "unknown") }}
+          {{
+            connectionError
+              ? "Job status unavailable"
+              : cancellationPending
+                ? "Cancellation requested"
+                : statusCopy(job?.status || "unknown")
+          }}
         </h2>
         <p class="job-id">
           Job <code>{{ credential.jobId }}</code> ·
@@ -155,7 +162,13 @@ const successful = computed(() =>
       </li>
     </ol>
     <p
-      v-if="!terminal && !connectionError && job?.status === 'running' && !job?.stage"
+      v-if="cancellationPending && !connectionError"
+      class="stage-unavailable"
+    >
+      Waiting for the worker to stop the job.
+    </p>
+    <p
+      v-else-if="!terminal && !connectionError && job?.status === 'running' && !job?.stage"
       class="stage-unavailable"
     >
       <AppIcon
@@ -176,13 +189,13 @@ const successful = computed(() =>
       ><button
         class="cancel-button"
         type="button"
-        :disabled="cancelling"
+        :disabled="cancelling || cancellationPending"
         @click="$emit('cancel')"
       >
         <AppIcon
           name="stop"
           :size="16"
-        />{{ cancelling ? "Cancelling…" : "Cancel job" }}
+        />{{ cancelling || cancellationPending ? "Cancelling…" : "Cancel job" }}
       </button>
     </div>
     <div
@@ -239,7 +252,11 @@ const successful = computed(() =>
       v-if="terminal"
       class="queue-row"
     >
-      <span>Download the results and copy the recovery link before leaving this job.</span
+      <span>{{
+        successful
+          ? "Download the results and copy the recovery link before leaving this job."
+          : "Copy the recovery link to revisit this job."
+      }}</span
       ><button
         class="leave-job-button"
         type="button"

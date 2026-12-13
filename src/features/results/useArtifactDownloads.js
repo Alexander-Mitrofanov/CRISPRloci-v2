@@ -20,12 +20,10 @@ export function useArtifactDownloads(job, credential, client = api, save = saveB
         !Number.isFinite(Number(artifact?.size_bytes)) || Number(artifact.size_bytes) > 0,
     ),
   );
-  const bundle = computed(() =>
-    artifacts.value.find((artifact) =>
-      `${artifact?.kind || ""} ${artifact?.filename || artifact?.name || ""}`
-        .toLowerCase()
-        .match(/bundle|archive|results\.zip/),
-    ),
+  const bundle = computed(
+    () =>
+      artifacts.value.find((artifact) => (artifact.filename || artifact.name) === "results.zip") ||
+      artifacts.value.find((artifact) => /^(bundle|archive)$/i.test(artifact.kind)),
   );
   const individual = computed(() =>
     artifacts.value
@@ -51,6 +49,7 @@ export function useArtifactDownloads(job, credential, client = api, save = saveB
     downloadController = undefined;
     downloadLatch = false;
     downloading.value = "";
+    error.value = "";
   }
 
   // Completion and expiry refreshes replace these objects without changing the
@@ -76,26 +75,22 @@ export function useArtifactDownloads(job, credential, client = api, save = saveB
     const controller = new AbortController();
     downloadController = controller;
     const currentCredential = credential.value;
-    const currentBundle = bundle.value;
+    const target = artifact || bundle.value;
     try {
-      const blob = artifact
+      const blob = target
         ? await client.downloadArtifact(
             currentCredential.jobId,
-            id,
+            artifactId(target),
             currentCredential.accessToken,
-            { signal: controller.signal },
+            { signal: controller.signal, maxBytes: target.size_bytes },
           )
-        : currentBundle
-          ? await client.downloadArtifact(
-              currentCredential.jobId,
-              artifactId(currentBundle),
-              currentCredential.accessToken,
-              { signal: controller.signal },
-            )
-          : await client.downloadBundle(currentCredential.jobId, currentCredential.accessToken, {
-              signal: controller.signal,
-            });
+        : await client.downloadBundle(currentCredential.jobId, currentCredential.accessToken, {
+            signal: controller.signal,
+          });
       if (controller.signal.aborted) return;
+      if (target?.size_bytes !== undefined && blob.size !== Number(target.size_bytes)) {
+        throw new Error("The downloaded file size does not match the job record. Please retry.");
+      }
       save(
         blob,
         artifact

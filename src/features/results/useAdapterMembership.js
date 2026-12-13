@@ -24,7 +24,12 @@ export function useAdapterMembership(summary, job, credential, client = api) {
         (item) => String(item?.name || item?.filename || "") === "adapter/manifest.json",
       );
       const artifactId = artifact ? String(artifact.artifact_id || artifact.id || "") : "";
-      if (!artifactId || !currentCredential?.jobId || !currentCredential?.accessToken) {
+      if (
+        !artifactId ||
+        !currentCredential?.jobId ||
+        !currentCredential?.accessToken ||
+        artifact.size_bytes > MAX_ADAPTER_MANIFEST_BYTES
+      ) {
         artifactGroups.value = null;
         membershipStatus.value = "unavailable";
         return;
@@ -38,7 +43,7 @@ export function useAdapterMembership(summary, job, credential, client = api) {
           currentCredential.jobId,
           artifactId,
           currentCredential.accessToken,
-          { signal: controller.signal },
+          { signal: controller.signal, maxBytes: MAX_ADAPTER_MANIFEST_BYTES },
         );
         if (controller.signal.aborted) return;
         if (Number(blob?.size) > MAX_ADAPTER_MANIFEST_BYTES) {

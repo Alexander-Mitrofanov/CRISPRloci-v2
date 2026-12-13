@@ -5,7 +5,11 @@ const PRIVATE_REQUEST_POLICY = Object.freeze({
   cache: "no-store",
   credentials: "omit",
   referrerPolicy: "no-referrer",
+  redirect: "error",
 });
+const READ_TIMEOUT_MS = 15_000;
+// Allow large uploads to finish before the proxy's 120-second upstream read window.
+const SUBMIT_TIMEOUT_MS = 180_000;
 
 export class ApiError extends Error {
   constructor(message, status = 0, code = "request_failed") {
@@ -69,8 +73,9 @@ async function parseJsonResponse(response) {
   let payload = null;
   try {
     payload = await response.json();
-  } catch {
-    // A controlled status message is safer and clearer than a JSON parser detail.
+  } catch (error) {
+    // Keep cancellation and transport failures distinguishable from invalid JSON.
+    if (error.name === "AbortError" || (response.ok && error instanceof TypeError)) throw error;
   }
   if (!response.ok) {
     const detail = payload?.detail;
@@ -81,34 +86,55 @@ async function parseJsonResponse(response) {
       detail?.code,
     );
   }
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    Array.isArray(payload) ||
+    !Object.keys(payload).length
+  ) {
+    throw new ApiError("The analysis service returned an invalid response.", 0, "invalid_response");
+  }
   return payload;
 }
 
-async function boundedText(response, maxBytes) {
-  const tooLarge = () => new ApiError("This sequence file exceeds the input byte limit.");
-  if (Number(response.headers.get("content-length")) > maxBytes) {
+function unconfirmedRequest(method, authenticated) {
+  if (method === "POST") {
+    return "The service did not confirm the submission. Your job may already have been queued. Check your connection before submitting again.";
+  }
+  if (method === "DELETE") {
+    return "Cancellation could not be confirmed. The service is unreachable or did not respond. Keep your recovery link and retry. The job may still be running.";
+  }
+  if (authenticated) {
+    return "Job status could not be refreshed. The analysis service is unreachable or took too long to respond. Your recovery link is still available.";
+  }
+  return "The analysis service is unreachable or took too long to respond.";
+}
+
+async function boundedResponse(response, maxBytes, message) {
+  if (
+    !Number.isSafeInteger(maxBytes) ||
+    maxBytes < 0 ||
+    Number(response.headers.get("content-length")) > maxBytes
+  ) {
     await response.body?.cancel();
-    throw tooLarge();
+    throw new ApiError(message);
   }
-  if (!response.body) throw new ApiError("The sequence file is empty.");
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  const parts = [];
+  if (!response.body) throw new ApiError("The requested file is empty.");
+  // Keep the browser's native blob buffering for large archives. Also count
+  // actual bytes when Content-Length is missing or describes compressed data.
   let bytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > maxBytes) throw tooLarge();
-      parts.push(decoder.decode(value, { stream: true }));
-    }
-    parts.push(decoder.decode());
-    return parts.join("");
-  } finally {
-    await reader.cancel();
-    reader.releaseLock();
-  }
+  const stream = response.body.pipeThrough(
+    new TransformStream({
+      transform(chunk, controller) {
+        bytes += chunk.byteLength;
+        if (bytes > maxBytes) throw new ApiError(message);
+        controller.enqueue(chunk);
+      },
+    }),
+  );
+  return new Response(stream, {
+    headers: { "Content-Type": response.headers.get("content-type") || "" },
+  });
 }
 
 export function createApiClient(baseUrl = DEFAULT_API_BASE, fetchImpl = globalThis.fetch) {
@@ -119,22 +145,28 @@ export function createApiClient(baseUrl = DEFAULT_API_BASE, fetchImpl = globalTh
     ...extra,
   });
 
-  async function jobRequest(path, accessToken, { signal, method = "GET" } = {}) {
+  async function jsonRequest(path, { signal, method = "GET", accessToken, body } = {}) {
     const controller = new AbortController();
     let timedOut = false;
     const abort = () => controller.abort();
     if (signal?.aborted) abort();
     else signal?.addEventListener("abort", abort, { once: true });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, 15_000);
+    const timer = setTimeout(
+      () => {
+        timedOut = true;
+        controller.abort();
+      },
+      method === "POST" ? SUBMIT_TIMEOUT_MS : READ_TIMEOUT_MS,
+    );
+    const headers = accessToken ? jobHeaders(accessToken) : { Accept: "application/json" };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
     try {
       return await parseJsonResponse(
         await fetchImpl(endpoint(path), {
           ...PRIVATE_REQUEST_POLICY,
           method,
-          headers: jobHeaders(accessToken),
+          headers,
+          body,
           signal: controller.signal,
         }),
       );
@@ -142,9 +174,7 @@ export function createApiClient(baseUrl = DEFAULT_API_BASE, fetchImpl = globalTh
       if (signal?.aborted) throw error;
       if (timedOut || error instanceof TypeError) {
         throw new ApiError(
-          method === "DELETE"
-            ? "Cancellation could not be confirmed. The service is unreachable or did not respond. Keep your recovery link and retry; the job may still be running."
-            : "Job status could not be refreshed. The analysis service is unreachable or took too long to respond. Your recovery link is still available.",
+          unconfirmedRequest(method, Boolean(accessToken)),
           0,
           timedOut ? "request_timeout" : "network_error",
         );
@@ -163,13 +193,7 @@ export function createApiClient(baseUrl = DEFAULT_API_BASE, fetchImpl = globalTh
       .replace(/\/+$/, ""),
 
     async catalogSummary({ signal } = {}) {
-      return parseJsonResponse(
-        await fetchImpl(endpoint(contractPath("catalog_summary")), {
-          ...PRIVATE_REQUEST_POLICY,
-          headers: { Accept: "application/json" },
-          signal,
-        }),
-      );
+      return jsonRequest(contractPath("catalog_summary"), { signal });
     },
 
     async catalogPage(entity, filters = {}, { signal } = {}) {
@@ -189,63 +213,36 @@ export function createApiClient(baseUrl = DEFAULT_API_BASE, fetchImpl = globalTh
           query.set(key, String(filters[key]));
         }
       }
-      return parseJsonResponse(
-        await fetchImpl(endpoint(`${contractPath(routes[entity])}?${query}`), {
-          ...PRIVATE_REQUEST_POLICY,
-          headers: { Accept: "application/json" },
-          signal,
-        }),
-      );
+      return jsonRequest(`${contractPath(routes[entity])}?${query}`, { signal });
     },
 
     async catalogArray(arrayId, { signal } = {}) {
-      return parseJsonResponse(
-        await fetchImpl(endpoint(contractPath("catalog_array", { array_id: arrayId })), {
-          ...PRIVATE_REQUEST_POLICY,
-          headers: { Accept: "application/json" },
-          signal,
-        }),
-      );
+      return jsonRequest(contractPath("catalog_array", { array_id: arrayId }), { signal });
     },
 
     async health({ signal } = {}) {
-      return parseJsonResponse(
-        await fetchImpl(endpoint(contractPath("health")), {
-          ...PRIVATE_REQUEST_POLICY,
-          headers: { Accept: "application/json" },
-          signal,
-        }),
-      );
+      return jsonRequest(contractPath("health"), { signal });
     },
 
     async config({ signal } = {}) {
-      return parseJsonResponse(
-        await fetchImpl(endpoint(contractPath("config")), {
-          ...PRIVATE_REQUEST_POLICY,
-          headers: { Accept: "application/json" },
-          signal,
-        }),
-      );
+      return jsonRequest(contractPath("config"), { signal });
     },
 
     async submit(payload, { signal } = {}) {
-      return parseJsonResponse(
-        await fetchImpl(endpoint(contractPath("submit_job")), {
-          ...PRIVATE_REQUEST_POLICY,
-          method: publicApiContract.routes.submit_job.method,
-          headers: { Accept: "application/json", "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-          signal,
-        }),
-      );
+      return jsonRequest(contractPath("submit_job"), {
+        method: publicApiContract.routes.submit_job.method,
+        body: JSON.stringify(payload),
+        signal,
+      });
     },
 
     async getJob(jobId, accessToken, { signal } = {}) {
-      return jobRequest(contractPath("job_status", { job_id: jobId }), accessToken, { signal });
+      return jsonRequest(contractPath("job_status", { job_id: jobId }), { accessToken, signal });
     },
 
     async cancelJob(jobId, accessToken, { signal } = {}) {
-      return jobRequest(contractPath("cancel_job", { job_id: jobId }), accessToken, {
+      return jsonRequest(contractPath("cancel_job", { job_id: jobId }), {
+        accessToken,
         method: publicApiContract.routes.cancel_job.method,
         signal,
       });
@@ -261,7 +258,7 @@ export function createApiClient(baseUrl = DEFAULT_API_BASE, fetchImpl = globalTh
       return response.blob();
     },
 
-    async downloadArtifact(jobId, artifactId, accessToken, { signal } = {}) {
+    async downloadArtifact(jobId, artifactId, accessToken, { signal, maxBytes } = {}) {
       const response = await fetchImpl(
         endpoint(contractPath("artifact", { job_id: jobId, artifact_id: artifactId })),
         {
@@ -271,7 +268,13 @@ export function createApiClient(baseUrl = DEFAULT_API_BASE, fetchImpl = globalTh
         },
       );
       if (!response.ok) return parseJsonResponse(response);
-      return response.blob();
+      if (maxBytes === undefined) return response.blob();
+      const bounded = await boundedResponse(
+        response,
+        maxBytes,
+        "The download exceeds its expected size.",
+      );
+      return bounded.blob();
     },
 
     async readSequenceArtifact(
@@ -289,7 +292,12 @@ export function createApiClient(baseUrl = DEFAULT_API_BASE, fetchImpl = globalTh
         },
       );
       if (!response.ok) return parseJsonResponse(response);
-      return boundedText(response, Math.min(maxBytes, 20_000_000));
+      const bounded = await boundedResponse(
+        response,
+        Math.min(maxBytes, 20_000_000),
+        "This sequence file exceeds the input byte limit.",
+      );
+      return new TextDecoder("utf-8", { fatal: true }).decode(await bounded.arrayBuffer());
     },
   };
 }

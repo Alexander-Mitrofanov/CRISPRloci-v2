@@ -1,6 +1,7 @@
 import { onBeforeUnmount, ref, watch } from "vue";
 
 import { api } from "../api.js";
+import contract from "../contracts/public-api-v1.json";
 import {
   isRecoveryHash,
   installRecoverySectionNavigation,
@@ -18,7 +19,7 @@ export function useJobSession(client = api, browser = window) {
   const exampleSnapshot = ref(null);
   const pollError = ref(recovered.error);
   const cancelling = ref(false);
-  let cancellingCredential;
+  let cancelController;
   let pollTimer;
   let pollController;
   let revealTimer;
@@ -27,6 +28,34 @@ export function useJobSession(client = api, browser = window) {
     window.clearTimeout(pollTimer);
     pollController?.abort();
     pollController = undefined;
+  }
+
+  function stopCancellation() {
+    cancelController?.abort();
+    cancelController = undefined;
+    cancelling.value = false;
+  }
+
+  function recordStatus(current, latest) {
+    if (
+      !(
+        contract.enums.job_statuses.includes(latest?.status) ||
+        TERMINAL_STATUSES.has(latest?.status)
+      ) ||
+      (latest.job_id !== undefined && latest.job_id !== current.jobId)
+    ) {
+      throw new Error("The service returned an invalid job status. We will retry automatically.");
+    }
+    if (latest.expires_at && latest.expires_at !== current.expiresAt) {
+      // The server decides expiry. A clock ahead of the server must not reject
+      // an accessible result, and metadata changes must not restart polling.
+      current.expiresAt = normalizeJobCredential(
+        { ...current, expiresAt: latest.expires_at },
+        0,
+      ).expiresAt;
+    }
+    job.value = latest;
+    pollError.value = "";
   }
 
   async function poll() {
@@ -39,16 +68,10 @@ export function useJobSession(client = api, browser = window) {
         signal: request.signal,
       });
       if (request.signal.aborted || credential.value !== current) return;
-      job.value = latest;
-      pollError.value = "";
-      if (latest.expires_at && latest.expires_at !== current.expiresAt) {
-        credential.value = normalizeJobCredential({ ...current, expiresAt: latest.expires_at });
-        return;
-      }
+      recordStatus(current, latest);
       if (!TERMINAL_STATUSES.has(latest.status)) pollTimer = window.setTimeout(poll, 2_500);
     } catch (error) {
-      if (request.signal.aborted || error.name === "AbortError" || credential.value !== current)
-        return;
+      if (request.signal.aborted || credential.value !== current) return;
       if ([401, 403, 404, 410].includes(error.status)) {
         credential.value = null;
         job.value = null;
@@ -77,10 +100,7 @@ export function useJobSession(client = api, browser = window) {
     credential,
     (next) => {
       stopPolling();
-      if (cancellingCredential && !sameJobCapability(cancellingCredential, next)) {
-        cancellingCredential = undefined;
-        cancelling.value = false;
-      }
+      stopCancellation();
       replaceBrowserRecovery(next, browser);
       if (next) void poll();
     },
@@ -91,6 +111,8 @@ export function useJobSession(client = api, browser = window) {
     if (isRecoveryHash(browser.location.hash)) {
       const next = readBrowserRecovery(browser);
       if (next.credential) {
+        exampleSnapshot.value = null;
+        if (sameJobCapability(credential.value, next.credential)) return;
         credential.value = next.credential;
         job.value = null;
         pollError.value = "";
@@ -121,6 +143,7 @@ export function useJobSession(client = api, browser = window) {
   }
 
   function onExampleLoaded(snapshot) {
+    if (credential.value) return;
     exampleSnapshot.value = snapshot;
     window.clearTimeout(revealTimer);
     if (snapshot)
@@ -132,27 +155,32 @@ export function useJobSession(client = api, browser = window) {
 
   async function cancel() {
     const current = credential.value;
-    if (!current || sameJobCapability(cancellingCredential, current)) return;
-    cancellingCredential = current;
+    if (
+      !current ||
+      cancelController ||
+      job.value?.cancel_requested ||
+      TERMINAL_STATUSES.has(job.value?.status)
+    )
+      return;
+    const request = new AbortController();
+    cancelController = request;
     cancelling.value = true;
     stopPolling();
     pollError.value = "";
     try {
-      const response = await client.cancelJob(current.jobId, current.accessToken);
-      if (!sameJobCapability(credential.value, current)) return;
-      job.value = response?.job || response;
+      const response = await client.cancelJob(current.jobId, current.accessToken, {
+        signal: request.signal,
+      });
+      if (request.signal.aborted) return;
+      recordStatus(current, response?.job || response);
     } catch (error) {
-      if (!sameJobCapability(credential.value, current)) return;
+      if (request.signal.aborted) return;
       pollError.value = error.message || "The cancellation request failed.";
     } finally {
-      if (sameJobCapability(cancellingCredential, current)) {
-        cancellingCredential = undefined;
+      if (cancelController === request) {
+        cancelController = undefined;
         cancelling.value = false;
-        if (
-          sameJobCapability(credential.value, current) &&
-          !TERMINAL_STATUSES.has(job.value?.status)
-        )
-          pollTimer = window.setTimeout(poll, 2_500);
+        if (!TERMINAL_STATUSES.has(job.value?.status)) pollTimer = window.setTimeout(poll, 2_500);
       }
     }
   }
@@ -167,6 +195,7 @@ export function useJobSession(client = api, browser = window) {
   onBeforeUnmount(() => {
     window.clearTimeout(revealTimer);
     stopPolling();
+    stopCancellation();
     browser.removeEventListener("hashchange", onHashChange);
     browser.removeEventListener("online", retryWhenAvailable);
     browser.removeEventListener("focus", retryWhenAvailable);

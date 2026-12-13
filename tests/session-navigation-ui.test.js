@@ -50,6 +50,52 @@ async function openExample() {
 }
 
 describe("navigation from an existing example session", () => {
+  it("replaces an example with the job selected by a recovery fragment", async () => {
+    await openExample();
+    window.history.pushState(null, "", `/#job=${job.job_id}.${token}`);
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(await screen.findByRole("heading", { name: "Queued" })).toBeInTheDocument();
+    expect(screen.queryByText(/Precomputed example result ready/)).not.toBeInTheDocument();
+  });
+
+  it("keeps a fresh submission credential when the browser clock is ahead", async () => {
+    api.submit.mockResolvedValueOnce({
+      job: { ...job, expires_at: "2030-01-02T00:00:00Z" },
+      access_token: token,
+    });
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse("2030-01-03T00:00:00Z"));
+    render(App);
+    await fireEvent.click(screen.getByRole("link", { name: "Detect arrays" }));
+    await fireEvent.update(screen.getByRole("textbox"), ">a\nACGT\n");
+    await fireEvent.click(screen.getByRole("button", { name: "Compute", exact: true }));
+    expect(window.location.hash).toBe(`#job=${job.job_id}.${token}`);
+    expect(api.getJob).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a single submission in flight across cached method forms", async () => {
+    let finish;
+    api.submit.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(App);
+    await fireEvent.click(screen.getByRole("link", { name: "Detect arrays" }));
+    await fireEvent.update(screen.getByRole("textbox"), ">a\nACGT\n");
+    await fireEvent.click(screen.getByRole("button", { name: "Compute", exact: true }));
+    await fireEvent.click(screen.getByRole("link", { name: "Methods" }));
+    await fireEvent.click(screen.getByRole("link", { name: "Orientation-aware evolution" }));
+    await fireEvent.update(screen.getByRole("textbox"), ">a\nACGT\n>b\nACGA\n");
+    const compute = screen.getByRole("button", { name: "Compute", exact: true });
+    expect(compute).toBeDisabled();
+    await fireEvent.submit(compute.closest("form"));
+    expect(api.submit).toHaveBeenCalledOnce();
+    finish({ job, access_token: token });
+    expect(await screen.findByRole("heading", { name: "Queued" })).toBeInTheDocument();
+    expect(window.location.hash).toBe(`#job=${job.job_id}.${token}`);
+  });
+
   it("opens a newly submitted job and preserves its recovery fragment", async () => {
     await openExample();
     await fireEvent.click(screen.getByRole("link", { name: "Methods" }));

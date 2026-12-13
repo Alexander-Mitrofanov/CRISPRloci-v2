@@ -21,6 +21,40 @@ afterEach(() => {
 });
 
 describe("result request composables", () => {
+  it("only identifies the registered ZIP as the bundle and rejects truncated downloads", async () => {
+    const client = { downloadArtifact: vi.fn().mockResolvedValue(new Blob(["zip"])) };
+    const save = vi.fn();
+    const job = ref({
+      artifacts: [
+        { artifact_id: "info", name: "archive-info.txt", size_bytes: 3 },
+        { artifact_id: "bundle", name: "results.zip", size_bytes: 123 },
+      ],
+    });
+    const result = inScope(() => useArtifactDownloads(job, ref(credential), client, save));
+    expect(result.bundle.value.artifact_id).toBe("bundle");
+    await result.download();
+    expect(client.downloadArtifact).toHaveBeenCalledWith(
+      credential.jobId,
+      "bundle",
+      credential.accessToken,
+      expect.objectContaining({ maxBytes: 123 }),
+    );
+    expect(save).not.toHaveBeenCalled();
+    expect(result.error.value).toMatch(/size/i);
+    job.value = null;
+    expect(result.error.value).toBe("");
+  });
+
+  it("skips oversized membership data before starting a download", () => {
+    const client = { downloadArtifact: vi.fn() };
+    const job = ref({
+      artifacts: [{ artifact_id: "id", name: "adapter/manifest.json", size_bytes: 1_000_001 }],
+    });
+    const result = inScope(() => useAdapterMembership(ref({}), job, ref(credential), client));
+    expect(client.downloadArtifact).not.toHaveBeenCalled();
+    expect(result.membershipStatus.value).toBe("unavailable");
+  });
+
   it("puts the compact result before sequence ports and downloads its exact contents", async () => {
     const blob = new Blob([JSON.stringify({ complete: true, data: { matches: [] } })]);
     const client = { downloadArtifact: vi.fn().mockResolvedValue(blob) };
@@ -54,7 +88,7 @@ describe("result request composables", () => {
   });
 
   it("selects a bundle, filters empty artifacts, and saves authenticated downloads", async () => {
-    const blob = new Blob(["zip"]);
+    const blob = new Blob(["tree"]);
     const client = { downloadArtifact: vi.fn().mockResolvedValue(blob) };
     const save = vi.fn();
     const job = ref({

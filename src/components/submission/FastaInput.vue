@@ -2,7 +2,7 @@
 import { ref } from "vue";
 
 import { readableBases } from "../../fasta.js";
-import { readableBytes } from "../../utils/formatting.js";
+import { useTextFile } from "../../features/submission/index.js";
 import AppIcon from "../common/AppIcon.vue";
 
 const props = defineProps({
@@ -22,36 +22,9 @@ const props = defineProps({
   exampleDisabled: Boolean,
   maxRequestBytes: { type: Number, default: 0 },
 });
-const emit = defineEmits(["update:sequence", "update:filename", "load-example"]);
+const emit = defineEmits(["update:sequence", "update:filename", "load-example", "file-pending"]);
 const fileInput = ref(null);
-const fileError = ref("");
-
-function updateSequence(value) {
-  emit("update:sequence", value);
-  emit("update:filename", "pasted-input.fasta");
-  fileError.value = "";
-}
-
-async function onFile(event) {
-  const [file] = event.target.files || [];
-  event.target.value = "";
-  if (!file) return;
-  const margin = props.maxRequestBytes
-    ? Math.min(65_536, Math.floor(props.maxRequestBytes * 0.05))
-    : 0;
-  const limit = props.maxRequestBytes ? Math.max(1, props.maxRequestBytes - margin) : 0;
-  if (limit && file.size > limit) {
-    fileError.value = `The selected file is ${readableBytes(file.size)}. It must be smaller than ${readableBytes(limit)} so the JSON request fits the service limit.`;
-    return;
-  }
-  try {
-    emit("update:sequence", await file.text());
-    emit("update:filename", file.name);
-    fileError.value = "";
-  } catch {
-    fileError.value = "The selected file could not be read as plain text.";
-  }
-}
+const { fileError, updateSequence, onFile } = useTextFile(props, emit);
 </script>
 
 <template>
@@ -102,6 +75,7 @@ async function onFile(event) {
       <button
         class="upload-button"
         type="button"
+        :disabled="loadingExample"
         @click="fileInput?.click()"
       >
         <AppIcon
@@ -113,6 +87,7 @@ async function onFile(event) {
       <input
         ref="fileInput"
         type="file"
+        :disabled="loadingExample"
         tabindex="-1"
         accept=".fa,.fasta,.fna,.ffn,.fas,.txt,.json,text/plain,application/json"
         :aria-label="arrayInput ? 'Upload array JSON file' : 'Upload FASTA file'"

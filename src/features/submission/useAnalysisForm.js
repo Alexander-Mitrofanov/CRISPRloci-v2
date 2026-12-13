@@ -1,5 +1,5 @@
 import { validAssociationGrouping } from "./association.js";
-import { computed, ref } from "vue";
+import { computed, inject, onScopeDispose, provide, ref } from "vue";
 
 import { ApiError, api } from "../../api.js";
 import {
@@ -26,18 +26,35 @@ const INITIAL_OPTIONS = Object.freeze({
   toolOptions: {},
 });
 
+const submissionKey = Symbol("submission");
+
+// Keep the lock and the one-time credential recipient alive across cached
+// method changes, including eviction of the form that initiated the request.
+export function provideSubmissionSession(submitted) {
+  const session = { pending: ref(false), submitted };
+  provide(submissionKey, session);
+  onScopeDispose(() => {
+    session.submitted = null;
+  });
+}
+
 export function useAnalysisForm(props, emit, client = api, fetcher = globalThis.fetch) {
+  const session = inject(submissionKey, {
+    pending: ref(false),
+    submitted: (...args) => emit("submitted", ...args),
+  });
   const mode = ref(props.initialMode || "loci");
   const sequence = ref(props.initialInput?.sequence || "");
   const filename = ref(props.initialInput?.filename || "input.fasta");
   const options = ref({ ...INITIAL_OPTIONS, molecule: props.initialInput?.molecule || "DNA" });
   const submitting = ref(false);
   const loadingExample = ref(false);
+  const readingFile = ref(false);
   const error = ref("");
   const preparedExample = ref(null);
   const preparedExampleSequence = ref("");
-  let submittingLatch = false;
-  let exampleLatch = false;
+  let exampleController;
+  onScopeDispose(() => exampleController?.abort());
 
   const molecule = computed(() =>
     ["repeats", "rna_family"].includes(mode.value) ? options.value.molecule : "DNA",
@@ -161,6 +178,8 @@ export function useAnalysisForm(props, emit, client = api, fetcher = globalThis.
   // Submission and visible readiness use this single list of blocking reasons.
   const validationIssues = computed(() => {
     const issues = [...optionIssues.value];
+    if (readingFile.value) issues.push({ message: "Reading the selected file." });
+    if (loadingExample.value) issues.push({ message: "Loading the example." });
     const inputIssue = (message) => issues.push({ field: "fasta-input", message });
     if (!inspection.value.valid) inputIssue(inspection.value.errors[0] || "Enter sequence input.");
     else {
@@ -201,24 +220,41 @@ export function useAnalysisForm(props, emit, client = api, fetcher = globalThis.
       issues.push({
         message: "Another job is open. Save its recovery link, then finish or leave it.",
       });
+    else if (session.pending.value && !submitting.value)
+      issues.push({
+        message: "Wait for the current submission to finish before starting another.",
+      });
     return issues;
   });
   const ready = computed(() => validationIssues.value.length === 0);
 
   async function loadExample() {
     const assets = exampleAssetsFor(mode.value, options.value);
-    if (exampleLatch || !assets || props.hasActiveJob) return;
-    exampleLatch = true;
+    if (
+      exampleController ||
+      !assets ||
+      props.hasActiveJob ||
+      readingFile.value ||
+      submitting.value ||
+      props.initialInput
+    )
+      return;
+    const draft = submission.value;
+    const request = new AbortController();
+    exampleController = request;
+    const timer = setTimeout(() => request.abort(), 30_000);
     loadingExample.value = true;
     error.value = "";
     try {
       const [inputResponse, resultResponse] = await Promise.all([
         fetcher(`${import.meta.env.BASE_URL}${assets.input}`, {
+          signal: request.signal,
           cache: "no-store",
           credentials: "omit",
           referrerPolicy: "no-referrer",
         }),
         fetcher(`${import.meta.env.BASE_URL}${assets.result}`, {
+          signal: request.signal,
           cache: "no-store",
           credentials: "omit",
           referrerPolicy: "no-referrer",
@@ -235,6 +271,7 @@ export function useAnalysisForm(props, emit, client = api, fetcher = globalThis.
       const { snapshot } = await validateExampleInput(rawSnapshot, exampleSequence, {
         maxHeaderCharacters: props.limits.maxHeaderCharacters || 200,
       });
+      if (request.signal.aborted || submission.value !== draft || props.hasActiveJob) return;
       if (snapshot.job.mode !== mode.value)
         throw new Error("The example result belongs to a different method.");
       const recorded = snapshot.example.submission_options || {};
@@ -256,16 +293,21 @@ export function useAnalysisForm(props, emit, client = api, fetcher = globalThis.
       preparedExampleSequence.value = exampleSequence;
       emit("example-loaded", null);
     } catch (loadError) {
-      error.value = loadError.message || "The example demonstration could not be loaded.";
+      if (submission.value === draft)
+        error.value = request.signal.aborted
+          ? "Loading the example timed out. Please try again."
+          : loadError.message || "The example demonstration could not be loaded.";
     } finally {
-      exampleLatch = false;
+      clearTimeout(timer);
+      request.abort();
+      exampleController = undefined;
       loadingExample.value = false;
     }
   }
 
   async function submit() {
-    if (!ready.value || submittingLatch) return;
-    submittingLatch = true;
+    if (!ready.value || session.pending.value) return;
+    session.pending.value = true;
     submitting.value = true;
     error.value = "";
     try {
@@ -291,16 +333,21 @@ export function useAnalysisForm(props, emit, client = api, fetcher = globalThis.
       if (!jobId || !response?.access_token) {
         throw new ApiError("The service returned an incomplete job credential.");
       }
-      const credential = normalizeJobCredential({
-        jobId,
-        accessToken: response.access_token,
-        expiresAt: response?.expires_at || submittedJob?.expires_at,
-      });
-      emit("submitted", credential, { ...submittedJob, mode: mode.value });
+      // Only the server knows whether a newly accepted job has expired. Keep
+      // its one-time credential even if the browser clock is ahead.
+      const credential = normalizeJobCredential(
+        {
+          jobId,
+          accessToken: response.access_token,
+          expiresAt: response?.expires_at || submittedJob?.expires_at,
+        },
+        0,
+      );
+      session.submitted?.(credential, { ...submittedJob, mode: mode.value });
     } catch (submitError) {
       error.value = submitError.message || "The analysis could not be submitted.";
     } finally {
-      submittingLatch = false;
+      session.pending.value = false;
       submitting.value = false;
     }
   }
@@ -314,6 +361,7 @@ export function useAnalysisForm(props, emit, client = api, fetcher = globalThis.
     options,
     submitting,
     loadingExample,
+    readingFile,
     hasExample,
     error,
     inspection,

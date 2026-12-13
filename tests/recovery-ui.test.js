@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/vue";
+import { flushPromises } from "@vue/test-utils";
 import { defineComponent } from "vue";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -21,12 +22,123 @@ const nextCredential = {
 const configured = api.configured;
 
 afterEach(() => {
+  vi.useRealTimers();
   api.configured = configured;
   vi.restoreAllMocks();
   window.history.replaceState(null, "", "/");
 });
 
+function openRecovery(value) {
+  window.history.replaceState(null, "", `/${serializeRecoveryHash(value)}`);
+  window.dispatchEvent(new HashChangeEvent("hashchange"));
+}
+
+function mountSession(client) {
+  let state;
+  openRecovery(credential);
+  const view = render(
+    defineComponent({
+      setup() {
+        state = useJobSession(client);
+        return () => null;
+      },
+    }),
+  );
+  return { ...state, unmount: view.unmount };
+}
+
 describe("private job recovery links", () => {
+  it("does not fetch completed results again just to record their expiry", async () => {
+    vi.useFakeTimers();
+    const client = {
+      getJob: vi.fn().mockResolvedValue({ status: "completed", expires_at: credential.expiresAt }),
+    };
+    const session = mountSession(client);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(session.credential.value.expiresAt).toBe(credential.expiresAt);
+    expect(client.getJob).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { job_id: nextCredential.jobId, status: "completed" },
+    { job_id: credential.jobId, status: "unexpected" },
+    {},
+  ])("preserves the previous job when an invalid status is returned %j", async (done) => {
+    vi.useFakeTimers();
+    const running = { job_id: credential.jobId, status: "running" };
+    const client = {
+      getJob: vi.fn().mockResolvedValueOnce(running).mockResolvedValue(done),
+      cancelJob: vi.fn().mockResolvedValue({ job: done }),
+    };
+    const session = mountSession(client);
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(session.job.value).toEqual(running);
+    expect(session.pollError.value).toBeTruthy();
+    await session.cancel();
+    expect(session.job.value).toEqual(running);
+    expect(session.pollError.value).toBeTruthy();
+  });
+
+  it("discards a late cancellation if a different job was opened and the first reopened", async () => {
+    vi.useFakeTimers();
+    let finish;
+    const client = {
+      getJob: vi.fn().mockResolvedValue({ status: "running" }),
+      cancelJob: vi.fn().mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      ),
+    };
+    const session = mountSession(client);
+    const pending = session.cancel();
+    openRecovery(nextCredential);
+    openRecovery(credential);
+    await flushPromises();
+    finish({ job: { status: "cancelled" } });
+    await pending;
+    expect(session.job.value.status).toBe("running");
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(client.getJob).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not restart polling after a cancellation resolves past unmount", async () => {
+    vi.useFakeTimers();
+    let finish;
+    const client = {
+      getJob: vi.fn().mockResolvedValue({ status: "running" }),
+      cancelJob: vi.fn().mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      ),
+    };
+    const session = mountSession(client);
+    const pending = session.cancel();
+    session.unmount();
+    finish({ job: { status: "running", cancel_requested: true } });
+    await pending;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(client.getJob).toHaveBeenCalledOnce();
+  });
+
+  it("shows a pending cancellation until the worker confirms it", async () => {
+    vi.useFakeTimers();
+    openRecovery(credential);
+    const running = { status: "running", cancel_requested: true };
+    vi.spyOn(api, "getJob")
+      .mockResolvedValueOnce(running)
+      .mockResolvedValue({ status: "cancelled", cancel_requested: true });
+    render(App);
+    await flushPromises();
+    expect(screen.getByRole("button", { name: /cancelling/i })).toBeDisabled();
+    expect(screen.getByRole("heading", { name: "Cancellation requested" })).toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(screen.getByRole("heading", { name: "Analysis cancelled" })).toBeInTheDocument();
+  });
+
   it("copies the fragment link and explains its bearer capability", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {
@@ -232,7 +344,7 @@ describe("private job recovery links", () => {
     });
     window.history.replaceState(null, "", `/${serializeRecoveryHash(credential)}`);
     vi.spyOn(api, "getJob").mockImplementation(async (jobId) => ({
-      status: "complete",
+      status: "running",
       marker: jobId === credential.jobId ? "job-a" : "job-b",
     }));
     let resolveFirstCancel;

@@ -11,6 +11,7 @@ import { useJobSession } from "./composables/useJobSession.js";
 import { useServiceConfig } from "./composables/useServiceConfig.js";
 import CatalogView from "./components/catalog/CatalogView.vue";
 import { exampleAssetsFor } from "./example.js";
+import { provideSubmissionSession } from "./features/submission/index.js";
 
 const { service, limits, refresh: refreshService } = useServiceConfig();
 const {
@@ -44,10 +45,10 @@ let handoffRevision = 0;
 const { method, page, chooseMethod, showMethods, showResults, showDatabase } =
   useAnalysisNavigation(hasSession);
 
-function submitted(nextCredential, initialJob) {
+provideSubmissionSession((nextCredential, initialJob) => {
   onSubmitted(nextCredential, initialJob);
   if (page.value !== "database") showResults(true);
-}
+});
 
 function exampleLoaded(snapshot) {
   onExampleLoaded(snapshot);
@@ -120,7 +121,6 @@ const blocksSubmission = computed(
           :has-active-job="blocksSubmission"
           @back="showMethods"
           @change-mode="chooseMethod"
-          @submitted="submitted"
           @example-loaded="exampleLoaded"
         />
       </KeepAlive>

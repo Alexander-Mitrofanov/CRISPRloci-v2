@@ -1,6 +1,7 @@
 import { onBeforeUnmount, onMounted, ref } from "vue";
 
 import { api } from "../api.js";
+import contract from "../contracts/public-api-v1.json";
 
 const DEFAULT_LIMITS = Object.freeze({
   maxBases: 0,
@@ -11,6 +12,40 @@ const DEFAULT_LIMITS = Object.freeze({
   maxHeaderCharacters: 200,
 });
 const RETRY_INTERVAL_MS = 10_000;
+
+function validateReadiness(health, config) {
+  // Older releases returned just the version, or just modes and limits.
+  const ready =
+    health?.status === undefined
+      ? typeof health?.version === "string" && health.version.trim()
+      : ["ok", "ready"].includes(health.status);
+  if (!ready) throw new Error("The analysis service is not ready.");
+  const hasConfig =
+    config?.api_version !== undefined
+      ? [contract.api_version, "1.0.0"].includes(config.api_version)
+      : Array.isArray(config?.modes) ||
+        config?.max_total_bases !== undefined ||
+        config?.max_sequence_bases !== undefined;
+  const limits = [
+    "max_total_bases",
+    "max_sequence_bases",
+    "max_record_bases",
+    "max_request_bytes",
+    "max_records",
+    "max_archive_bytes",
+    "max_header_characters",
+  ];
+  if (
+    !hasConfig ||
+    (config.modes !== undefined && !Array.isArray(config.modes)) ||
+    limits.some(
+      (key) =>
+        config[key] !== undefined && (!Number.isSafeInteger(config[key]) || config[key] <= 0),
+    )
+  ) {
+    throw new Error("The analysis service returned an invalid configuration.");
+  }
+}
 
 export function useServiceConfig(client = api) {
   const service = ref({ state: "checking", message: "Checking analysis service" });
@@ -33,6 +68,7 @@ export function useServiceConfig(client = api) {
         client.config({ signal: request.signal }),
       ]);
       if (request.signal.aborted) return;
+      validateReadiness(health, config);
       service.value = {
         state: "online",
         message: "Analysis service ready",

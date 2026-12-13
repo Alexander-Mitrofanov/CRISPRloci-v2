@@ -20,6 +20,53 @@ const renderForm = (props = {}) => render(AnalysisForm, { props: { service, limi
 afterEach(() => vi.restoreAllMocks());
 
 describe("Vue submission policy", () => {
+  it.each([
+    ["detection", "Upload FASTA file", ">a\nACGT\n"],
+    ["metagenomic", "Upload FASTQ file", fastq],
+  ])(
+    "keeps the newest draft during overlapping %s file reads",
+    async (initialMode, label, input) => {
+      renderForm({ initialMode });
+      const textarea = screen.getByRole("textbox");
+      const compute = screen.getByRole("button", { name: "Compute", exact: true });
+      const choose = (file) =>
+        fireEvent.change(screen.getByLabelText(label), { target: { files: [file] } });
+      let finish;
+      await fireEvent.update(textarea, input);
+      expect(compute).toBeEnabled();
+      await choose({
+        name: "old.txt",
+        size: 12,
+        text: () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      });
+      expect(compute).toBeDisabled();
+      await choose({ name: "new.txt", size: input.length, text: async () => input });
+      expect(compute).toBeEnabled();
+      finish("old");
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(textarea).toHaveValue(input);
+      expect(screen.getByText("new.txt")).toBeInTheDocument();
+
+      await choose({
+        name: "stale.txt",
+        size: 10,
+        text: () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      });
+      await fireEvent.update(textarea, "edited");
+      finish("obsolete");
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(textarea).toHaveValue("edited");
+    },
+  );
+
   it.each(ANALYSIS_MODES)("submits the method selected for the $id page", async ({ id }) => {
     const submitSpy = vi.spyOn(api, "submit").mockResolvedValue({
       job_id: "0123456789abcdef0123456789abcdef",

@@ -40,6 +40,23 @@ beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 
 describe("service readiness retries", () => {
+  it.each([
+    ["health", {}],
+    ["health", { status: "degraded", version: "2.1.0" }],
+    ["config", {}],
+    ["config", { api_version: "v999", modes: ["detection"] }],
+    ["config", { api_version: "v1", max_request_bytes: -1 }],
+  ])("rejects malformed or unavailable %s data and retries", async (method, malformed) => {
+    const api = client();
+    api[method].mockResolvedValueOnce(malformed);
+    const state = mountService(api);
+    await flushPromises();
+    expect(state.service.value.state).toBe("offline");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(state.service.value.state).toBe("online");
+    expect(api[method]).toHaveBeenCalledTimes(2);
+  });
+
   it("retains explicitly advertised scientific modes", async () => {
     const api = client();
     api.config.mockResolvedValue({ modes: ["detection", "protospacer", null] });
